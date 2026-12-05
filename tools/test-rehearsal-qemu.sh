@@ -21,7 +21,7 @@ virt-fw-vars "${args[@]}"
 accel=tcg; [[ -w /dev/kvm ]] && accel=kvm
 cp "$IMG" "$W/disk.img"
 timeout 900 qemu-system-x86_64 \
-  -machine q35,smm=on,accel=$accel -m 2048 -nographic -no-reboot \
+  -machine q35,smm=on,accel=$accel -cpu max -m 2048 -nographic -no-reboot \
   -global driver=cfi.pflash01,property=secure,value=on \
   -drive if=pflash,format=raw,unit=0,readonly=on,file="$CODE" \
   -drive if=pflash,format=raw,unit=1,file="$W/vars.fd" \
