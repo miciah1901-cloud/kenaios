@@ -128,7 +128,9 @@ jobs:
         run: |
           IMG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kenai-os"
           skopeo login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}"
-          skopeo copy --all --preserve-digests "docker://$IMG:testing" "docker://$IMG:latest"
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          # single source, no changes: buildx pushes the same manifest list, so the digest (and cosign signature) stay
+          docker buildx imagetools create --tag "$IMG:latest" "$IMG:testing"
           a=$(skopeo inspect --format '{{.Digest}}' "docker://$IMG:testing")
           b=$(skopeo inspect --format '{{.Digest}}' "docker://$IMG:latest")
           [ "$a" = "$b" ] || { echo "digest changed: $a vs $b"; exit 1; }
