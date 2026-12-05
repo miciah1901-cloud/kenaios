@@ -1,0 +1,76 @@
+#!/usr/bin/bash
+# kenai-health: did this boot actually work? Runs ~4 min after boot (kenai-health.timer).
+#
+# Healthy = the NVIDIA driver is loaded AND Gaming Mode (or Desktop) started.
+#   healthy   -> clear this version's failure count, PIN it as known-good
+#                (pinned versions are never garbage-collected, so there's always one to go back to)
+#   unhealthy -> count a failure for this version; on the 2nd failure, roll back to the
+#                previous version automatically and leave a TV notice explaining what happened.
+# No arrow keys, no GRUB menu needed. Every external command is overridable for tests.
+set -euo pipefail
+
+STATE=${KENAI_STATE_DIR:-/var/lib/kenai}
+RPMOSTREE=${RPMOSTREE:-rpm-ostree}
+OSTREE=${OSTREE:-ostree}
+SYSTEMCTL=${SYSTEMCTL:-systemctl}
+PGREP=${PGREP:-pgrep}
+NVIDIA_SYS=${NVIDIA_SYS:-/sys/module/nvidia}
+WAIT_SECONDS=${WAIT_SECONDS:-120}     # extra grace for slow starts
+MAX_FAILS=2
+mkdir -p "$STATE/health"
+
+log() { echo "kenai-health: $*"; }
+notice() { printf '%s\n%s\n' "$1" "$2" >"$STATE/notice"; }
+
+# Booted deployment: checksum, index, how many deployments, pinned indexes
+read -r CSUM IDX COUNT PINNED < <("$RPMOSTREE" status --json | python3 -c '
+import json,sys
+d=json.load(sys.stdin)["deployments"]
+b=next(i for i,x in enumerate(d) if x.get("booted"))
+pins=",".join(str(i) for i,x in enumerate(d) if x.get("pinned")) or "-"
+print(d[b]["checksum"], b, len(d), pins)')
+
+# First boot of a fresh install reboots once for the NVIDIA key: don't judge that boot
+if grep -q '^pending' "$STATE/secureboot-status" 2>/dev/null; then
+  log "NVIDIA key setup still pending; not judging this boot"; exit 0
+fi
+
+session_up() { $PGREP -x gamescope >/dev/null || $PGREP -x gamescope-wl >/dev/null || $PGREP -x plasmashell >/dev/null; }
+nvidia_up() { [[ -d $NVIDIA_SYS ]]; }
+
+healthy=0
+for ((t = 0; t <= WAIT_SECONDS; t += 10)); do
+  if session_up && nvidia_up; then healthy=1; break; fi
+  (( t < WAIT_SECONDS )) && sleep "${HEALTH_SLEEP:-10}"
+done
+
+fails_file=$STATE/health/$CSUM.fails
+if (( healthy )); then
+  rm -f "$fails_file"
+  echo "$CSUM" >"$STATE/health/last-good"
+  # Keep exactly one pin: this known-good version
+  if [[ $PINNED != *"$IDX"* || $PINNED == "-" ]]; then
+    "$OSTREE" admin pin "$IDX" >/dev/null
+  fi
+  IFS=',' read -ra pins <<<"${PINNED/-/}"
+  for p in "${pins[@]}"; do [[ -n $p && $p != "$IDX" ]] && "$OSTREE" admin pin --unpin "$p" >/dev/null || true; done
+  # A NVIDIA-trust or rollback notice from before is now resolved
+  [[ -f $STATE/notice ]] && grep -q '^\(nvidia\|unhealthy\)' "$STATE/notice" && rm -f "$STATE/notice"
+  log "healthy: pinned $CSUM"
+  exit 0
+fi
+
+why="Gaming Mode didn't start"
+nvidia_up || why="the NVIDIA driver didn't load"
+fails=$(( $(cat "$fails_file" 2>/dev/null || echo 0) + 1 ))
+echo "$fails" >"$fails_file"
+log "unhealthy ($why), failure $fails/$MAX_FAILS for $CSUM"
+
+if (( fails < MAX_FAILS )); then exit 0; fi
+if (( COUNT < 2 )); then
+  notice "unhealthy" "Kenai isn't starting properly ($why), and there's no older version to go back to. Your PC is safe. Ask Kenai Assistant, or use Windows for now."
+  exit 0
+fi
+notice "rolled-back" "The last update failed to start twice ($why), so Kenai went back to the previous version automatically. Nothing to do: the next good update installs normally."
+"$RPMOSTREE" rollback
+"$SYSTEMCTL" reboot --no-block

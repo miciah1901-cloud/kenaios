@@ -1,0 +1,12 @@
+[Unit]
+Description=Kenai OS: make Linux the default boot entry (sticky last-OS)
+After=local-fs.target
+Before=display-manager.service
+ConditionPathExists=/sys/firmware/efi/efivars
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/kenai/kenai-bootctl claim-linux
+
+[Install]
+WantedBy=multi-user.target

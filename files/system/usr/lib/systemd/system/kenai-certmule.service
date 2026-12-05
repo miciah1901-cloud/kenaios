@@ -1,0 +1,12 @@
+[Unit]
+Description=Kenai OS: install NVIDIA Secure Boot trust cert (no MokManager)
+After=local-fs.target
+Before=display-manager.service
+ConditionPathExists=/sys/firmware/efi/efivars
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/kenai/kenai-certmule-install
+
+[Install]
+WantedBy=multi-user.target

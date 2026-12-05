@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Boot to Windows
+Comment=Make Windows the default OS and restart into it
+Exec=/usr/bin/kenai-switch windows
+Icon=/usr/share/kenai/art/kenai-icon-512.png
+Terminal=false
+Categories=System;Game;
+Keywords=windows;reboot;dual boot;kenai;

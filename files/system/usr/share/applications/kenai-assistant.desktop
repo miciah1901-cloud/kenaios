@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Kenai Assistant
+Comment=Ask Claude, Grok or Gemini about your PC. Talk with X, fixes run only after you press A
+Exec=/usr/libexec/kenai/kenai-ai
+Icon=/usr/share/kenai/art/assistant-icon-512.png
+Terminal=false
+Categories=System;Utility;
+Keywords=ai;claude;grok;gemini;help;assistant;kenai;

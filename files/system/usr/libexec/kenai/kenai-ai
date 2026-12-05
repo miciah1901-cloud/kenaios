@@ -1,0 +1,455 @@
+#!/usr/bin/python3
+"""Kenai Assistant: Claude / Grok / Gemini on the couch.
+
+  kenai-ai              open the assistant (Gaming Mode tile or app menu)
+  kenai-ai setup        store API keys (run once in Desktop Mode > Konsole)
+
+What it can do:
+  - Reads Kenai's status (boot entries, NVIDIA key, GPU, recent errors) so it can troubleshoot.
+  - Can PROPOSE one shell command. It never runs anything until you press A on the
+    confirm card. Dangerous commands (disks, Secure Boot, boot entries, OS image)
+    are blocked outright, even if you press A.
+  - Voice: press X to talk, X again to send. Speech is transcribed with Gemini.
+Keys live in ~/.config/kenai/ai.env (mode 600). Nothing is sent anywhere until you ask.
+"""
+import base64
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+CONF = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "kenai/ai.env"
+QML = os.environ.get("KENAI_AI_QML", "/usr/share/kenai/assistant.qml")
+
+# Defaults verified against each provider's docs (Nov 2026). Override in ai.env.
+PROVIDERS = {
+    "claude": dict(label="Claude", key="ANTHROPIC_API_KEY", model_var="CLAUDE_MODEL",
+                   model="claude-sonnet-5-5", base="https://api.anthropic.com", color="#E8432A"),
+    "grok":   dict(label="Grok", key="XAI_API_KEY", model_var="GROK_MODEL",
+                   model="grok-4.7", base="https://api.x.ai", color="#F4EDE8"),
+    "gemini": dict(label="Gemini", key="GEMINI_API_KEY", model_var="GEMINI_MODEL",
+                   model="gemini-3.8-flash", base="https://generativelanguage.googleapis.com", color="#8AB6FF"),
+}
+ORDER = ["claude", "grok", "gemini"]
+
+SYSTEM = """You are the built-in assistant of Kenai OS, a Bazzite-based (Fedora Atomic) couch-gaming
+Linux on the owner's PC: RTX 4080 Super, Ryzen 9800X3D, ASUS B850, 4K 60 Hz TV with no VRR,
+dual-boot with Windows 11 on another drive. The owner uses a controller from the couch.
+Kenai facts: boots to Steam Gaming Mode; "Boot to Windows" tile switches the default OS;
+NVIDIA is trusted under Secure Boot via shim_certificate.efi (no MokManager);
+every game is capped at 60 fps; status: `kenai-switch status`. Kenai checks each boot and
+automatically undoes an update that fails twice; the owner can also use the "Undo Last Update" tile.
+Rules:
+- Answer in plain words, short enough to read on a TV (max ~8 lines).
+- To fix something, you may propose ONE shell command in a block:
+  ```run
+  <command>
+  ```
+  The owner must press A before it runs. It runs as the normal user, no sudo.
+  Explain in one line what it does first. Prefer read-only diagnostics.
+- Never propose commands that touch disks, partitions, boot entries, Secure Boot,
+  MOK, the OS image (rpm-ostree rebase/reset), or that delete user files.
+Current system status:
+{context}"""
+
+# Hard blocklist: refused even if the owner presses A.
+BLOCK = [
+    (r"\b(sudo|pkexec|doas|su)\b", "needs admin rights: run it yourself in Desktop Mode > Konsole"),
+    (r"\b(mkfs|wipefs|fdisk|sfdisk|parted|gdisk|sgdisk|cryptsetup)\b", "touches disks/partitions"),
+    (r"\bdd\b[^|]*\bof=", "writes raw data to a device or file"),
+    (r">\s*/dev/(sd|nvme|vd|mmcblk)", "writes to a disk device"),
+    (r"\b(efibootmgr|bootctl|kenai-bootctl|grub2?-\w+|bootupctl)\b", "changes boot entries"),
+    (r"\b(mokutil|sbctl|sbsign|keyctl)\b", "touches Secure Boot keys"),
+    (r"\brpm-ostree\s+(rebase|reset|uninstall|override|kargs|initramfs|cleanup)\b|\bbootc\s+(switch|rollback)\b", "changes the OS image"),
+    (r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/|~|\$HOME|/home|/var|/etc)(\s|/?$)", "deletes system or home folders"),
+    (r"\bchmod\s+-R\b|\bchown\s+-R\b", "recursive permission change"),
+    (r"(curl|wget)[^|]*\|\s*(ba|z|da)?sh\b", "pipes a download straight into a shell"),
+    (r":\(\)\s*\{", "fork bomb"),
+    (r"\bshutdown\b|\bpoweroff\b|\bhalt\b|\bsystemctl\s+(poweroff|halt|reboot|kexec)", "use the Boot to Windows tile or the power menu instead"),
+]
+
+
+def blocked(cmd):
+    """-> reason string if the command must never run, else None."""
+    for pat, why in BLOCK:
+        if re.search(pat, cmd):
+            return why
+    return None
+
+
+def extract_run(text):
+    """First ```run block in a reply -> command string (or None)."""
+    m = re.search(r"```run\s*\n(.+?)\n?```", text, re.S)
+    return m.group(1).strip() if m else None
+
+
+def strip_run(text):
+    return re.sub(r"```run\s*\n.+?\n?```", "", text, flags=re.S).strip()
+
+
+def load_env(path=CONF):
+    env = {}
+    try:
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return env
+
+
+def configured(env):
+    return [p for p in ORDER if env.get(PROVIDERS[p]["key"])]
+
+
+# ---- system context (read-only, short timeouts) --------------------------------------
+CONTEXT_CMDS = [
+    ("NVIDIA key", "cat /var/lib/kenai/secureboot-status 2>/dev/null || echo 'not checked yet'"),
+    ("Kenai notice", "cat /var/lib/kenai/notice 2>/dev/null | tr '\\n' ' ' || true"),
+    ("Last healthy version", "cat /var/lib/kenai/health/last-good 2>/dev/null | cut -c1-12"),
+    ("GPU", "nvidia-smi --query-gpu=name,driver_version,temperature.gpu,utilization.gpu,memory.used --format=csv,noheader 2>&1 | head -n2"),
+    ("OS image", "rpm-ostree status --booted 2>/dev/null | sed -n '2,4p'"),
+    ("Recent errors (this boot)", "journalctl -b -p 3 --no-pager -n 15 -o cat 2>/dev/null | tail -n 15"),
+    ("Disk", "df -h /var 2>/dev/null | tail -n1"),
+    ("Uptime", "uptime -p 2>/dev/null"),
+]
+
+
+def gather_context(runner=None):
+    runner = runner or (lambda c: subprocess.run(["bash", "-c", c], capture_output=True, text=True, timeout=5).stdout)
+    out = []
+    for label, cmd in CONTEXT_CMDS:
+        try:
+            val = runner(cmd).strip()
+        except Exception as e:  # noqa: BLE001 - context is best-effort
+            val = f"(unavailable: {e.__class__.__name__})"
+        out.append(f"- {label}: {val or '(none)'}")
+    return "\n".join(out)
+
+
+# ---- providers ------------------------------------------------------------------------
+def _post(url, headers, body, timeout=60):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"content-type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"HTTP {e.code}: {detail}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"can't reach the service ({e.reason}). Is the PC online?") from None
+
+
+def base_url(name, env):
+    return env.get(f"KENAI_AI_BASE_{name.upper()}", PROVIDERS[name]["base"]).rstrip("/")
+
+
+def model_of(name, env):
+    return env.get(PROVIDERS[name]["model_var"], PROVIDERS[name]["model"])
+
+
+def ask(name, history, system, env):
+    """history: [{"role": "user"|"assistant", "text": str}] -> reply text."""
+    key = env.get(PROVIDERS[name]["key"])
+    if not key:
+        raise RuntimeError(f"No {PROVIDERS[name]['label']} API key. Run `kenai-ai setup` in Desktop Mode.")
+    url, model = base_url(name, env), model_of(name, env)
+    if name == "claude":
+        r = _post(f"{url}/v1/messages",
+                  {"x-api-key": key, "anthropic-version": "2023-06-01"},
+                  {"model": model, "max_tokens": 1024, "system": system,
+                   "messages": [{"role": m["role"], "content": m["text"]} for m in history]})
+        return "".join(b.get("text", "") for b in r.get("content", []) if b.get("type") == "text")
+    if name == "grok":
+        r = _post(f"{url}/v1/chat/completions", {"authorization": f"Bearer {key}"},
+                  {"model": model, "messages": [{"role": "system", "content": system}] +
+                   [{"role": m["role"], "content": m["text"]} for m in history]})
+        return r["choices"][0]["message"]["content"]
+    if name == "gemini":
+        r = _post(f"{url}/v1beta/models/{model}:generateContent", {"x-goog-api-key": key},
+                  {"systemInstruction": {"parts": [{"text": system}]},
+                   "contents": [{"role": "model" if m["role"] == "assistant" else "user",
+                                 "parts": [{"text": m["text"]}]} for m in history]})
+        return "".join(p.get("text", "") for p in r["candidates"][0]["content"]["parts"])
+    raise ValueError(name)
+
+
+def transcribe(wav_bytes, env):
+    """Voice -> text with Gemini (audio sent inline)."""
+    key = env.get("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError("Voice needs a Gemini API key. Run `kenai-ai setup`.")
+    r = _post(f"{base_url('gemini', env)}/v1beta/models/{model_of('gemini', env)}:generateContent",
+              {"x-goog-api-key": key},
+              {"contents": [{"role": "user", "parts": [
+                  {"text": "Transcribe this speech exactly. Reply with only the transcript."},
+                  {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode()}}]}]})
+    return "".join(p.get("text", "") for p in r["candidates"][0]["content"]["parts"]).strip()
+
+
+def run_command(cmd, timeout=60):
+    """Runs an APPROVED, non-blocked command as the user. -> output text."""
+    why = blocked(cmd)
+    if why:
+        return f"Blocked: {why}. Nothing was run."
+    try:
+        p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        out = (p.stdout + p.stderr).strip()
+        return f"(exit {p.returncode})\n{out[-3000:] or '(no output)'}"
+    except subprocess.TimeoutExpired:
+        return f"Stopped after {timeout} s (timeout)."
+
+
+class Session:
+    """Conversation + the safety rule, with no UI so it can be tested.
+    A proposed command is only ever stored as `pending`; it runs ONLY via approve()."""
+    def __init__(self, env, ask_fn=ask, run_fn=run_command, context=""):
+        self.env, self.ask_fn, self.run_fn, self.context = env, ask_fn, run_fn, context
+        avail = configured(env)
+        d = env.get("KENAI_AI_DEFAULT", "")
+        self.provider = d if d in PROVIDERS else (avail[0] if avail else "claude")
+        self.history, self.msgs, self.pending = [], [], ""
+        if not avail:
+            self.add("system", "No API keys yet. In Desktop Mode open Konsole and run:  kenai-ai setup")
+
+    def add(self, who, text):
+        self.msgs.append({"who": who, "text": text})
+
+    def reply(self):
+        text = self.ask_fn(self.provider, self.history, SYSTEM.format(context=self.context), self.env)
+        self.history.append({"role": "assistant", "text": text})
+        cmd = extract_run(text)
+        self.add(self.provider, strip_run(text) or "(proposed a command)")
+        if cmd:
+            why = blocked(cmd)
+            if why:
+                self.add("system", f"Blocked suggestion `{cmd}`: {why}.")
+            else:
+                self.pending = cmd
+
+    def send(self, text, voice=False):
+        text = text.strip()
+        if not text:
+            return
+        self.pending = ""                       # a new question drops an old proposal
+        self.add("you", ("🎙 " if voice else "") + text)
+        self.history.append({"role": "user", "text": text})
+        self.reply()
+
+    def approve(self):
+        cmd, self.pending = self.pending, ""
+        if not cmd:
+            return
+        out = self.run_fn(cmd)
+        self.add("system", f"Ran `{cmd}`\n{out}")
+        self.history.append({"role": "user", "text": f"I approved and ran `{cmd}`. Output:\n{out}\nWhat does this mean?"})
+        self.reply()
+
+    def reject(self):
+        if self.pending:
+            self.add("system", f"Skipped `{self.pending}`. Nothing was run.")
+            self.pending = ""
+
+    def cycle(self, step):
+        self.provider = ORDER[(ORDER.index(self.provider) + step) % len(ORDER)]
+        self.add("system", f"Now talking to {PROVIDERS[self.provider]['label']}"
+                 + ("" if self.env.get(PROVIDERS[self.provider]["key"]) else " (no key set)"))
+
+    def pad_action(self, code):
+        """Controller button -> action name. A/B mean run/skip ONLY while a command is pending."""
+        if self.pending:
+            return {304: "approve", 305: "reject"}.get(code)
+        return {304: "send", 305: "close", 307: "voice", 308: "type", 310: "prev", 311: "next"}.get(code)
+
+
+class Recorder:
+    """Microphone via PipeWire's pw-record (built into Bazzite)."""
+    def __init__(self):
+        self.proc, self.path = None, None
+
+    def start(self):
+        self.path = tempfile.mktemp(suffix=".wav")
+        self.proc = subprocess.Popen(["pw-record", "--rate", "16000", "--channels", "1", self.path],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop(self):
+        if not self.proc:
+            return b""
+        self.proc.terminate(); self.proc.wait(timeout=5); self.proc = None
+        try:
+            return pathlib.Path(self.path).read_bytes()
+        finally:
+            pathlib.Path(self.path).unlink(missing_ok=True)
+
+
+# ---- setup (Desktop Mode, keyboard) ------------------------------------------------------
+def setup():
+    import getpass
+    env = load_env()
+    print("Kenai Assistant setup. Press Enter to keep a key unchanged.\n"
+          "Keys: console.anthropic.com · console.x.ai · aistudio.google.com\n")
+    for name in ORDER:
+        p = PROVIDERS[name]
+        have = "set" if env.get(p["key"]) else "not set"
+        v = getpass.getpass(f"{p['label']} API key ({have}): ").strip()
+        if v:
+            env[p["key"]] = v
+    d = env.get("KENAI_AI_DEFAULT", configured(env)[0] if configured(env) else "claude")
+    v = input(f"Default assistant [claude/grok/gemini] ({d}): ").strip().lower()
+    env["KENAI_AI_DEFAULT"] = v if v in PROVIDERS else d
+    CONF.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("# Kenai Assistant keys (private, mode 600)\n")
+        for k, v in env.items():
+            f.write(f"{k}={shlex.quote(v)}\n")
+    os.chmod(CONF, 0o600)
+    print(f"Saved to {CONF}. Ready: {', '.join(PROVIDERS[p]['label'] for p in configured(env)) or 'none'}")
+
+
+# ---- UI ---------------------------------------------------------------------------------
+def run_ui():
+    from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtQml import QQmlApplicationEngine
+    try:  # reuse the confirm screen's controller code (load_module() is gone in Python 3.12)
+        import importlib.machinery
+        import importlib.util
+        ld = importlib.machinery.SourceFileLoader("kc", "/usr/libexec/kenai/kenai-confirm")
+        kc = importlib.util.module_from_spec(importlib.util.spec_from_loader("kc", ld))
+        ld.exec_module(kc)
+        pads = kc.open_pads()
+    except Exception:  # noqa: BLE001 - controller is optional (keyboard/mouse still work)
+        kc, pads = None, []
+
+    class Bridge(QObject):
+        changed = Signal()
+        padPressed = Signal(int)
+        sendRequested = Signal()   # A with no pending command: send what's typed
+        focusInput = Signal()      # Y: jump to the text box (Steam + X opens the keyboard)
+
+        def __init__(self, app):
+            super().__init__()
+            self.app = app
+            self.s = Session(load_env(), context="(loading…)")
+            self.busy_flag, self.listening = False, False
+            self.rec = Recorder()
+            self.padPressed.connect(self.pad)
+            threading.Thread(target=self._load_context, daemon=True).start()
+
+        def _load_context(self):
+            self.s.context = gather_context()
+
+        def _work(self, fn):
+            self.busy_flag = True; self.changed.emit()
+            def go():
+                try:
+                    fn()
+                except Exception as e:  # noqa: BLE001 - show every failure on screen
+                    self.s.add("system", f"Error: {e}")
+                finally:
+                    self.busy_flag = False; self.changed.emit()
+            threading.Thread(target=go, daemon=True).start()
+
+        @Slot(str)
+        def send(self, text):
+            if text.strip() and not self.busy_flag:
+                self._work(lambda: self.s.send(text))
+
+        @Slot()
+        def approve(self):        # A on the confirm card (the ONLY way a command runs)
+            if self.s.pending and not self.busy_flag:
+                self._work(self.s.approve)
+
+        @Slot()
+        def reject(self):         # B on the confirm card
+            self.s.reject(); self.changed.emit()
+
+        @Slot()
+        def voice(self):          # X: start / stop+send
+            if self.busy_flag:
+                return
+            if not self.listening:
+                try:
+                    self.rec.start(); self.listening = True
+                except OSError as e:
+                    self.s.add("system", f"Microphone unavailable: {e}")
+                self.changed.emit(); return
+            self.listening = False
+            audio = self.rec.stop()
+            def go():
+                said = transcribe(audio, self.s.env)
+                if said:
+                    self.s.send(said, voice=True)
+                else:
+                    self.s.add("system", "Didn't catch that. Press X and try again.")
+            self._work(go)
+
+        @Slot(int)
+        def cycle(self, step):    # LB / RB / Tab
+            self.s.cycle(step); self.changed.emit()
+
+        @Slot()
+        def close(self):
+            if self.s.pending:
+                self.reject()
+            else:
+                self.app.quit()
+
+        @Slot(int)
+        def pad(self, code):      # controller via evdev
+            act = self.s.pad_action(code)
+            {"approve": self.approve, "reject": self.reject, "send": self.sendRequested.emit,
+             "close": self.close, "voice": self.voice, "type": self.focusInput.emit,
+             "prev": lambda: self.cycle(-1), "next": lambda: self.cycle(1)}.get(act, lambda: None)()
+
+        providerLabel = Property(str, lambda s: PROVIDERS[s.s.provider]["label"], notify=changed)
+        providerColor = Property(str, lambda s: PROVIDERS[s.s.provider]["color"], notify=changed)
+        messages = Property("QVariantList", lambda s: list(s.s.msgs), notify=changed)
+        pendingCommand = Property(str, lambda s: s.s.pending, notify=changed)
+        busy = Property(bool, lambda s: s.busy_flag, notify=changed)
+        isListening = Property(bool, lambda s: s.listening, notify=changed)
+
+    app = QGuiApplication(sys.argv)
+    app.setApplicationName("Kenai Assistant")
+    bridge = Bridge(app)
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("kenai", bridge)
+    engine.load(QUrl.fromLocalFile(QML))
+    if not engine.rootObjects():
+        print("kenai-ai: UI failed to load", file=sys.stderr)
+        return 1
+    if pads and kc:
+        def watch():
+            import evdev
+            import selectors
+            sel = selectors.DefaultSelector()
+            for d in pads:
+                sel.register(d, selectors.EVENT_READ)
+            while sel.get_map():
+                for k, _ in sel.select():
+                    try:
+                        for ev in k.fileobj.read():
+                            if ev.type == evdev.ecodes.EV_KEY and ev.value == 1:
+                                bridge.padPressed.emit(ev.code)
+                    except OSError:
+                        sel.unregister(k.fileobj)
+        threading.Thread(target=watch, daemon=True).start()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["setup"]:
+        setup()
+    else:
+        sys.exit(run_ui())

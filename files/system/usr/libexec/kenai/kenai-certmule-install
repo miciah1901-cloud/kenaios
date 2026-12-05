@@ -1,0 +1,94 @@
+#!/usr/bin/bash
+# kenai-certmule-install: arrow-key-free NVIDIA trust for Secure Boot.
+#
+# The image ships shim_certificate.efi ("certmule"): a tiny EFI file holding
+# Universal Blue's signing cert, signed with YOUR Kenai db key. You add that key
+# to the ASUS BIOS db with the mouse. Shim (15.6+) loads shim_certificate*.efi
+# from its own folder, checks it against db, and adds its certs to the MOK list
+# -> kernel .machine keyring -> NVIDIA modules are trusted. No MokManager.
+#
+# Every boot this:
+#   1. finds the ESP we actually booted from (BootCurrent's partition GUID)
+#   2. copies the file there if missing/changed
+#   3. if the Universal Blue key isn't trusted yet, reboots (max 2 tries)
+#   4. writes the result to /var/lib/kenai/secureboot-status
+set -euo pipefail
+
+SRC=${KENAI_CERTMULE_SRC:-/usr/lib/kenai/shim_certificate.efi}
+STATE=${KENAI_STATE_DIR:-/var/lib/kenai}
+ESP_CANDIDATES=${KENAI_ESP_CANDIDATES:-"/boot/efi /efi"}
+EFIBOOTMGR=${EFIBOOTMGR:-efibootmgr}
+MAX_TRIES=2
+ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+[[ -f $SRC ]] || { echo "no $SRC in image, skipping"; exit 0; }
+mkdir -p "$STATE"
+
+ESP=""; TMP=""
+cleanup() {
+  if [[ -n $TMP ]]; then umount "$TMP" 2>/dev/null || true; rmdir "$TMP" 2>/dev/null || true; fi
+  return 0
+}
+trap cleanup EXIT
+status() { echo "$1" >"$STATE/secureboot-status"; echo "kenai-certmule: $1"; }
+
+# Partition GUID of the entry we booted from: ...HD(1,GPT,<guid>,...)
+booted_guid() {
+  local out cur
+  out=$("$EFIBOOTMGR" -v 2>/dev/null) || return 0
+  cur=$(sed -nE 's/^BootCurrent: *//p' <<<"$out")
+  [[ -n $cur ]] || return 0
+  grep -E "^Boot$cur" <<<"$out" | sed -nE 's/.*HD\([0-9]+,GPT,([0-9a-fA-F-]{36}).*/\1/p' | head -n1 | tr 'A-F' 'a-f'
+}
+
+# 1) Mounted ESP holding Fedora/Bazzite's shim
+for p in $ESP_CANDIDATES; do
+  if mountpoint -q "$p" && [[ -f $p/EFI/fedora/shimx64.efi ]]; then ESP=$p; break; fi
+done
+# 2) Otherwise the ESP we booted from (by PARTUUID), mounted read-only to check first
+if [[ -z $ESP ]]; then
+  guid=$(booted_guid)
+  TMP=$(mktemp -d)
+  while read -r dev type puuid; do
+    [[ ${type,,} == "$ESP_TYPE" ]] || continue
+    [[ -z $guid || ${puuid,,} == "$guid" ]] || continue
+    mount -o ro "$dev" "$TMP" 2>/dev/null || continue
+    if [[ -f $TMP/EFI/fedora/shimx64.efi ]]; then
+      mount -o remount,rw "$TMP" && ESP=$TMP && break
+    fi
+    umount "$TMP"
+  done < <(lsblk -prno NAME,PARTTYPE,PARTUUID)
+fi
+[[ -n $ESP ]] || { status "error: Linux ESP not found"; exit 1; }
+
+DST=$ESP/EFI/fedora/shim_certificate.efi
+if ! cmp -s "$SRC" "$DST"; then
+  install -m 0644 "$SRC" "$DST"; sync
+  echo "installed $DST"
+fi
+
+# Is Universal Blue's key trusted now? (certmule certs appear in MokListRT)
+FPR_FILE=${KENAI_FPR_FILE:-/usr/lib/kenai/ublue-cert.sha1}   # written by CI
+MOKUTIL=${MOKUTIL:-mokutil}
+trusted() {
+  local want
+  want=$(tr -d ': \n' <"$FPR_FILE" 2>/dev/null | tr 'A-F' 'a-f')
+  [[ -n $want ]] || return 1
+  "$MOKUTIL" --list-enrolled 2>/dev/null | tr -d ': ' | tr 'A-F' 'a-f' | grep -q "$want"
+}
+tries_file=$STATE/certmule-tries
+if trusted; then
+  rm -f "$tries_file"
+  # an old "NVIDIA not trusted" TV warning is now resolved
+  [[ $(head -n1 "$STATE/notice" 2>/dev/null) == nvidia ]] && rm -f "$STATE/notice"
+  status "ok: NVIDIA signing key trusted"
+  exit 0
+fi
+tries=$(cat "$tries_file" 2>/dev/null || echo 0)
+if (( tries < MAX_TRIES )); then
+  echo $((tries + 1)) >"$tries_file"
+  status "pending: rebooting so shim loads the certificate (try $((tries + 1))/$MAX_TRIES)"
+  systemctl reboot --no-block
+else
+  status "error: key still not trusted after $MAX_TRIES reboots. Check the Kenai key is in the BIOS db"
+  printf 'nvidia\n%s\n' "The NVIDIA driver isn't trusted by Secure Boot, so games run on a basic display. Your PC is safe and nothing is broken. Check the Kenai key is in the BIOS db (ask Kenai Assistant), or use Windows for now." >"$STATE/notice"
+fi

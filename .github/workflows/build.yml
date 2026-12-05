@@ -1,0 +1,162 @@
+name: build kenai-os
+on:
+  schedule:
+    - cron: "17 14 * * *"   # daily rebuild so you track Bazzite updates
+  push:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+    inputs:
+      make_iso:
+        description: "Also build the Kenai OS installer ISO"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  bluebuild:
+    name: Build Kenai OS
+    needs: tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Arrow-key-free Secure Boot: build shim_certificate.efi (certmule)
+      # carrying Universal Blue's certs, signed with your Kenai db key.
+      - name: Fetch Universal Blue signing cert
+        # 1 KB file; same cert as the image's akmods-ublue.der (no multi-GB image pull)
+        run: curl -fsSL -o ublue-sb.der https://github.com/ublue-os/bazzite/raw/refs/heads/main/secure_boot.der
+      - name: Build + sign certmule
+        env:
+          KENAI_DB_KEY: ${{ secrets.KENAI_DB_KEY }}
+        run: |
+          podman run --rm -v "$PWD:/w:Z" -w /w -e KENAI_DB_KEY \
+            registry.fedoraproject.org/fedora:latest bash tools/build-certmule.sh
+
+      - name: Build Custom Image
+        uses: blue-build/github-action@v1.13
+        with:
+          recipe: recipe.yml
+          skip_checkout: true
+          cosign_private_key: ${{ secrets.SIGNING_SECRET }}
+          registry_token: ${{ github.token }}
+          pr_event_number: ${{ github.event.number }}
+          maximize_build_space: true
+
+  tests:
+    name: Kenai tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y -qq shellcheck python3-pil >/dev/null
+      - run: bash tests/run-all.sh
+
+  windows:
+    # The Windows half of the OS switch, tested on a real Windows machine
+    # (Windows PowerShell 5.1, same as the owner's PC). Firmware calls are faked.
+    name: Windows switch tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Switch logic, locale, failure handling, confirm screen
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\test-windows.ps1
+      - name: Installer really sets up tasks, shortcut, Fast Startup
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\test-install.ps1
+
+  rehearsal:
+    # Proves the arrow-key-free NVIDIA key chain BEFORE it reaches your PC:
+    # boots the real shim + Kenai key file + Bazzite kernel in a Secure Boot VM
+    # and tries to load the real NVIDIA module. Also builds the rehearsal USB.
+    name: NVIDIA key rehearsal (Secure Boot VM)
+    needs: bluebuild
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM (faster VM)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm || true
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq busybox-static cpio mtools fdisk xz-utils zstd qemu-system-x86 ovmf >/dev/null
+          pip install --quiet virt-firmware
+      - name: Fetch Universal Blue signing cert
+        run: curl -fsSL -o ublue-sb.der https://github.com/ublue-os/bazzite/raw/refs/heads/main/secure_boot.der
+      - name: Build rehearsal USB image from the built Kenai image
+        run: |
+          echo "${{ github.token }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          bash tools/build-rehearsal.sh "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kenai-os:testing" kenai-rehearsal.img
+      - name: Secure Boot VM, both keys in db -> must PASS
+        run: bash tools/test-rehearsal-qemu.sh kenai-rehearsal.img pass
+      - name: Control, Kenai key missing -> must FAIL (proves the test can fail)
+        run: bash tools/test-rehearsal-qemu.sh kenai-rehearsal.img control
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kenai-rehearsal
+          path: |
+            kenai-rehearsal.img
+            rehearsal-*.log
+          retention-days: 14
+
+  promote:
+    # Only a build that passed the Secure Boot rehearsal becomes :latest.
+    # Same repo + identical manifest = same digest, so the cosign signature stays valid.
+    name: Promote testing -> latest
+    needs: [tests, windows, rehearsal]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v3
+      - name: Copy :testing to :latest (digest preserved)
+        run: |
+          IMG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kenai-os"
+          skopeo login ghcr.io -u "${{ github.actor }}" -p "${{ github.token }}"
+          skopeo copy --all --preserve-digests "docker://$IMG:testing" "docker://$IMG:latest"
+          a=$(skopeo inspect --format '{{.Digest}}' "docker://$IMG:testing")
+          b=$(skopeo inspect --format '{{.Digest}}' "docker://$IMG:latest")
+          [ "$a" = "$b" ] || { echo "digest changed: $a vs $b"; exit 1; }
+      - name: Signature still valid on :latest
+        run: cosign verify --key cosign.pub "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kenai-os:latest" >/dev/null && echo "signed OK"
+
+  iso:
+    name: Build installer ISO   # NOTE: this installer action is archived; Bazzite moved to ublue-os/titanoboa
+    needs: [bluebuild, rehearsal, promote]   # no ISO unless the Secure Boot rehearsal passed
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.make_iso }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Build ISO
+        id: iso
+        uses: jasonn3/build-container-installer@main
+        with:
+          image_repo: ghcr.io/${{ github.repository_owner }}
+          image_name: kenai-os
+          image_tag: latest
+          variant: Kinoite
+          version: 45   # keep in step with Bazzite's Fedora base
+          iso_name: kenai-os.iso
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kenai-os-iso
+          path: kenai-os.iso
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

@@ -1,0 +1,30 @@
+#!/usr/bin/bash
+# kenai-notice: show Kenai's warnings on the TV, once each.
+# Written by root services into /var/lib/kenai/notice (line 1 = kind, line 2 = text):
+#   nvidia       NVIDIA key never got trusted (kenai-certmule-install)
+#   rolled-back  a bad update was undone automatically (kenai-health)
+#   unhealthy    not starting properly and nothing to roll back to (kenai-health)
+# A = open Kenai Assistant (it already sees the same status), B = dismiss.
+set -euo pipefail
+NOTICE=${KENAI_NOTICE:-/var/lib/kenai/notice}
+ACK=${KENAI_ACK:-${XDG_STATE_HOME:-$HOME/.local/state}/kenai/notice-ack}
+CONFIRM=${KENAI_CONFIRM:-/usr/libexec/kenai/kenai-confirm}
+AI=${KENAI_AI:-/usr/libexec/kenai/kenai-ai}
+
+[[ -s $NOTICE ]] || exit 0
+sum=$(sha256sum "$NOTICE" | cut -c1-16)
+[[ $(cat "$ACK" 2>/dev/null) == "$sum" ]] && exit 0     # already seen this one
+
+kind=$(sed -n 1p "$NOTICE"); text=$(sed -n 2p "$NOTICE")
+case $kind in
+  nvidia)      title="NVIDIA driver isn't trusted" ;;
+  rolled-back) title="Kenai undid an update" ;;
+  unhealthy)   title="Kenai isn't starting properly" ;;
+  *)           title="Kenai notice" ;;
+esac
+mkdir -p "$(dirname "$ACK")"
+if "$CONFIRM" --to kenai --seconds 0 --title "$title" --body "$text" --primary "Ask Assistant" --secondary "Dismiss"; then
+  echo "$sum" >"$ACK"
+  exec "$AI"
+fi
+echo "$sum" >"$ACK"
