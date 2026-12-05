@@ -28,6 +28,7 @@ timeout 900 qemu-system-x86_64 \
   -drive if=virtio,format=raw,file="$W/disk.img" \
   </dev/null 2>&1 | tee "rehearsal-$MODE.log" || true
 
+[[ $MODE == control ]] && { ! grep -q "KENAI-REHEARSAL: PASS" "rehearsal-$MODE.log" && grep -qE "KENAI-REHEARSAL: FAIL|Verification failed" "rehearsal-$MODE.log" && { echo "rehearsal control: blocked without the Kenai key, as expected"; exit 0; } || { echo "control did not fail: test is invalid"; exit 1; }; }
 want=PASS; [[ $MODE == control ]] && want=FAIL
 grep -q "secureboot=1" "rehearsal-$MODE.log" || { echo "Secure Boot was not on in the VM: test invalid"; exit 1; }
 grep -q "KENAI-REHEARSAL: $want" "rehearsal-$MODE.log" || { echo "expected $want"; exit 1; }
