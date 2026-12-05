@@ -10,7 +10,7 @@ $c = Get-ScheduledTask -TaskPath '\Kenai\' -TaskName 'ClaimWindows'
 $s = Get-ScheduledTask -TaskPath '\Kenai\' -TaskName 'SwitchToLinux'
 Check 'ClaimWindows runs as SYSTEM at startup' "$($c.Principal.UserId -match 'SYSTEM')/$(@($c.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' }).Count)" 'True/1'
 Check 'ClaimWindows action is -Mode ClaimWindows' ($c.Actions[0].Arguments -match '-Mode ClaimWindows') $true
-Check 'SwitchToLinux: highest privileges, no trigger (on demand only)' "$($s.Principal.RunLevel)/$(@($s.Triggers).Count)" 'Highest/0'
+Check 'SwitchToLinux: highest privileges, no trigger (on demand only)' "$($s.Principal.RunLevel)/$(($s.Triggers | Measure-Object).Count)" 'Highest/0'
 Check 'tasks keep running on battery' "$($c.Settings.DisallowStartIfOnBatteries)/$($s.Settings.StopIfGoingOnBatteries)" 'False/False'
 $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Kenai OS.lnk'))
 Check 'Desktop shortcut "Kenai OS" opens the confirm screen (not an instant restart)' ($lnk.Arguments -match 'kenai-confirm\.ps1') $true

@@ -18,6 +18,9 @@ for d in ublue-sb.der; do
 done
 [[ -s $W/certmule/db.esl ]] || { echo "no Universal Blue certs found" >&2; exit 1; }
 
+# binutils >= 2.44 rejects "--target efi-app-*" (it forces the INPUT format too, so the ELF .so
+# reads as "file format not recognized"). "-O" sets only the output format; works on old and new.
+sed -i 's/--target efi-app-/-O efi-app-/' "$W/certmule/Makefile"
 make -C "$W/certmule" update all
 
 umask 077
