@@ -91,7 +91,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq busybox-static cpio mtools fdisk xz-utils zstd qemu-system-x86 ovmf >/dev/null
-          pip install --quiet virt-firmware
+          pip install --quiet --break-system-packages virt-firmware
       - name: Fetch Universal Blue signing cert
         run: curl -fsSL -o ublue-sb.der https://github.com/ublue-os/bazzite/raw/refs/heads/main/secure_boot.der
       - name: Build rehearsal USB image from the built Kenai image
