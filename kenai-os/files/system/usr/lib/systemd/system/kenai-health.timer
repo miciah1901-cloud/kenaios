@@ -1,0 +1,9 @@
+[Unit]
+Description=Kenai OS: run the boot health check 4 minutes after boot
+
+[Timer]
+OnBootSec=4min
+Unit=kenai-health.service
+
+[Install]
+WantedBy=timers.target

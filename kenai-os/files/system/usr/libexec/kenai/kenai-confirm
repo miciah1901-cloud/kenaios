@@ -1,0 +1,217 @@
+#!/usr/bin/python3
+"""kenai-confirm: controller-first "are you sure?" screen for the OS switch.
+
+  kenai-confirm --to windows [--seconds 5]
+  exit 0 = go (A / Enter / click / countdown ran out)   exit 1 = cancelled (B / Esc)
+
+UI is QML (Qt 6, PySide6). The controller is read straight from evdev, so it
+works in Gaming Mode whatever Steam Input layout is active. Keyboard and mouse
+work too.
+"""
+import argparse
+import math
+import os
+import sys
+import threading
+import time
+
+DEST = {
+    "windows": dict(title="Switching to Windows",
+                    body="Kenai will restart into Windows. Windows stays your default "
+                         "until you tap Boot to Kenai OS.",
+                    accent="#4C8DFF", hot="#8AB6FF"),
+    "rollback": dict(title="Undo last update",
+                     body="Kenai will restart into the previous version. Games, saves and "
+                          "settings aren't touched.",
+                     accent="#FFB13D", hot="#FFD08A", on_accent="#2A1600"),   # dark text: amber is light
+    "kenai": dict(title="Switching to Kenai OS",
+                  body="Your PC will restart into Kenai. Kenai stays your default "
+                       "until you tap Boot to Windows.",
+                  accent="#E8432A", hot="#FF7A3D"),
+}
+QML = os.environ.get("KENAI_CONFIRM_QML", "/usr/share/kenai/confirm.qml")
+BTN_SOUTH, BTN_EAST = 304, 305  # A, B on Xbox-style layouts
+
+
+class Decision:
+    """Pure countdown/decision logic (no Qt) so it can be unit tested."""
+
+    def __init__(self, seconds, timeout_result="confirm"):
+        self.total = float(seconds)          # 0 = no countdown, wait for a press
+        self.left = float(seconds)
+        self.timeout_result = timeout_result
+        self.result = None  # "confirm" | "cancel"
+
+    def tick(self, dt):
+        if self.result is None and self.total > 0:
+            self.left = max(0.0, self.left - dt)
+            if self.left == 0.0:
+                self.result = self.timeout_result
+        return self.result
+
+    def press(self, what):
+        if self.result is None and what in ("confirm", "cancel"):
+            self.result = what
+        return self.result
+
+    @property
+    def shown(self):  # number on screen: 5,4,3,2,1
+        return max(1, math.ceil(self.left)) if self.result is None else 0
+
+    @property
+    def progress(self):  # ring fill 1.0 -> 0.0
+        return self.left / self.total if self.total else 0.0
+
+
+def open_pads():
+    """Every input device with an A button we're allowed to read."""
+    try:
+        import evdev
+    except ImportError:
+        return []
+    pads = []
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+            if BTN_SOUTH in dev.capabilities().get(evdev.ecodes.EV_KEY, []):
+                pads.append(dev)
+        except OSError:
+            continue
+    return pads
+
+
+def safe_for_pads(spec, pads):
+    """If we can't hear the controller's B button, never auto-restart: wait for a press."""
+    return spec if pads else dict(spec, timeout="cancel")
+
+
+def handle_event(ev, emit, ev_key=1):
+    """A -> confirm, B -> cancel (key-down only)."""
+    if ev.type == ev_key and ev.value == 1:
+        if ev.code == BTN_SOUTH:
+            emit("confirm")
+        elif ev.code == BTN_EAST:
+            emit("cancel")
+
+
+def watch_gamepads(pads, emit):
+    """Background thread: A -> confirm, B -> cancel."""
+    import evdev
+    import selectors
+    sel = selectors.DefaultSelector()
+    for dev in pads:
+        sel.register(dev, selectors.EVENT_READ)
+    while sel.get_map():
+        for key, _ in sel.select():
+            try:
+                for ev in key.fileobj.read():
+                    handle_event(ev, emit, evdev.ecodes.EV_KEY)
+            except OSError:
+                sel.unregister(key.fileobj)
+
+
+def screen_spec(dest="windows", seconds=5, **over):
+    """OS switch / undo screens by name; notices pass title/body/buttons and seconds=0."""
+    s = dict({"on_accent": "#FFFFFF"}, **DEST[dest])
+    s.update(primary="Restart now", secondary="Cancel", seconds=seconds, timeout="confirm")
+    s.update({k: v for k, v in over.items() if v is not None})
+    return s
+
+
+def fallback_dialog(spec):
+    """No PySide6: plain KDE dialog so nothing is ever silent."""
+    import shutil
+    import subprocess
+    if shutil.which("kdialog"):
+        return subprocess.call(["kdialog", "--title", spec["title"], "--yesno", spec["body"],
+                                "--yes-label", spec["primary"], "--no-label", spec["secondary"]])
+    print("kenai-confirm: no UI toolkit available", file=sys.stderr)
+    return 1
+
+
+def run_qt(spec):
+    from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtQml import QQmlApplicationEngine
+
+    class Bridge(QObject):
+        changed = Signal()
+        padPressed = Signal(str)
+
+        def __init__(self, app):
+            super().__init__()
+            self.app, self.info = app, spec
+            self.d = Decision(spec["seconds"], spec["timeout"])
+            self.padPressed.connect(self.press)  # queued across threads
+            self.last = time.monotonic()
+            self.timer = QTimer(self, interval=50, timeout=self._tick)
+            self.timer.start()
+
+        def _finish(self):
+            self.timer.stop()
+            self.app.exit(0 if self.d.result == "confirm" else 1)
+
+        def _tick(self):
+            now = time.monotonic()
+            dt, self.last = now - self.last, now   # real time, not timer ticks
+            if self.d.tick(dt):
+                self._finish()
+            self.changed.emit()
+
+        @Slot(str)
+        def press(self, what):
+            if self.d.press(what):
+                self._finish()
+
+        @Slot()
+        def confirm(self):
+            self.press("confirm")
+
+        @Slot()
+        def cancel(self):
+            self.press("cancel")
+
+        title = Property(str, lambda s: s.info["title"], constant=True)
+        body = Property(str, lambda s: s.info["body"], constant=True)
+        accent = Property(str, lambda s: s.info["accent"], constant=True)
+        hot = Property(str, lambda s: s.info["hot"], constant=True)
+        primary = Property(str, lambda s: s.info["primary"], constant=True)
+        counting = Property(bool, lambda s: s.d.total > 0, constant=True)
+        onAccent = Property(str, lambda s: s.info.get("on_accent", "#FFFFFF"), constant=True)
+        secondary = Property(str, lambda s: s.info["secondary"], constant=True)
+
+        remaining = Property(int, lambda s: s.d.shown, notify=changed)
+        progress = Property(float, lambda s: s.d.progress, notify=changed)
+
+    pads = open_pads()
+    spec = safe_for_pads(spec, pads)
+    app = QGuiApplication(sys.argv)
+    app.setApplicationName("Kenai Switch")
+    bridge = Bridge(app)
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("kenai", bridge)
+    engine.load(QUrl.fromLocalFile(QML))
+    if not engine.rootObjects():
+        return fallback_dialog(spec)
+    if pads:
+        threading.Thread(target=watch_gamepads, args=(pads, bridge.padPressed.emit), daemon=True).start()
+    return app.exec()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--to", choices=DEST, default="windows")
+    ap.add_argument("--seconds", type=float, default=5, help="0 = no countdown, wait for a press")
+    for f in ("title", "body", "primary", "secondary"):
+        ap.add_argument(f"--{f}")
+    a = ap.parse_args()
+    spec = screen_spec(a.to, a.seconds, title=a.title, body=a.body, primary=a.primary, secondary=a.secondary)
+    try:
+        import PySide6  # noqa: F401
+    except ImportError:
+        return fallback_dialog(spec)
+    return run_qt(spec)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

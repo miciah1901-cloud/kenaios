@@ -1,0 +1,11 @@
+[Unit]
+Description=Kenai: show warnings (NVIDIA trust, undone update) on the TV once
+
+[Service]
+Type=oneshot
+# after Steam / Gaming Mode has come up, so the screen lands on top
+ExecStartPre=/usr/bin/sleep 40
+ExecStart=/usr/libexec/kenai/kenai-notice
+
+[Install]
+WantedBy=default.target

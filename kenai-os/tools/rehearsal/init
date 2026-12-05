@@ -1,0 +1,72 @@
+#!/bin/sh
+# Kenai rehearsal: tiny init (busybox) for the NVIDIA-key dress-rehearsal USB.
+# Boot chain on the stick is the same as installed Kenai:
+#   firmware (Secure Boot ON) -> Fedora shim -> shim_certificate.efi (Kenai key)
+#   -> grub -> Bazzite kernel -> THIS script
+# It installs nothing, touches no disk, and only answers one question:
+#   "Did the Universal Blue NVIDIA signing cert land in the kernel's trusted keys?"
+# Every path can be overridden for tests.
+[ -n "$KENAI_TEST" ] || {
+  /bin/busybox --install -s /bin
+  mount -t proc proc /proc
+  mount -t sysfs sysfs /sys
+  mount -t devtmpfs dev /dev
+  mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+}
+CERT=${CERT:-/kenai/ublue-cert.der}
+CN_FILE=${CN_FILE:-/kenai/ublue-cert.cn}
+MOKVAR=${MOKVAR:-/sys/firmware/efi/mok-variables/MokListRT}
+MOKEFI=${MOKEFI:-/sys/firmware/efi/efivars/MokListRT-605dab50-e046-4300-abb6-3dd810dd8b23}
+SBVAR=${SBVAR:-/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c}
+DMESG=${DMESG:-dmesg}
+NVKO=${NVKO:-/kenai/nvidia.ko}
+INSMOD=${INSMOD:-insmod}
+VENDOR=${VENDOR:-/sys/class/dmi/id/sys_vendor}
+
+hex() { od -An -v -tx1 "$1" 2>/dev/null | tr -d ' \n'; }
+say() { echo "$*"; [ -n "$KENAI_TEST" ] || { echo "$*" >/dev/ttyS0; } 2>/dev/null; }
+
+# 1. Secure Boot really on? (efivar = 4 attribute bytes + 1 data byte)
+sb=0; [ "$(hex "$SBVAR" | tail -c 2)" = "01" ] && sb=1
+# 2. Is the cert in shim's MOK list (where shim_certificate.efi puts it)?
+want=$(hex "$CERT")
+mok=0
+for f in "$MOKVAR" "$MOKEFI"; do
+  [ -n "$want" ] && case "$(hex "$f")" in *"$want"*) mok=1 ;; esac
+done
+# 3. The real test: will the kernel accept the NVIDIA module's signature?
+#    Key errors = not trusted. Anything else (loaded, "No such device" in a VM,
+#    unknown symbol) happens AFTER the signature check passed.
+kern=0
+if [ -f "$NVKO" ]; then
+  out=$($INSMOD "$NVKO" 2>&1); rc=$?
+  case "$out" in
+    *"Required key not available"*|*"Key was rejected"*|*"key"*"rejected"*) kern=0 ;;
+    *) kern=1 ;;
+  esac
+  [ $rc -eq 0 ] && out="loaded"
+fi
+cn=$(cat "$CN_FILE" 2>/dev/null)
+logged=0   # informational only: db keys are logged too, so this can't decide
+[ -n "$cn" ] && $DMESG 2>/dev/null | grep -i "Loaded X.509 cert" | grep -qiF "$cn" && logged=1
+
+if [ "$sb" = 1 ] && [ "$mok" = 1 ] && [ "$kern" = 1 ]; then result=PASS; else result=FAIL; fi
+why=""
+[ "$sb" = 1 ]   || why="$why Secure Boot is OFF or unreadable. Turn it on in the BIOS.;"
+[ "$mok" = 1 ]  || why="$why Shim did not load the Kenai key file. Check kenai_db.der is in the BIOS db.;"
+[ "$mok" = 1 ] && [ "$kern" = 0 ] && why="$why Key reached shim but the kernel rejected the NVIDIA module ($out).;"
+
+say ""
+say "=============================================="
+say "  KENAI NVIDIA KEY REHEARSAL:   $result"
+say "=============================================="
+say "  secureboot=$sb  shim-mok-list=$mok  nvidia-module-accepted=$kern  (cert-logged=$logged)"
+[ -n "$why" ] && say "  Why:$why"
+[ "$result" = PASS ] && say "  Safe to install Kenai OS. Nothing was changed."
+[ "$result" = FAIL ] && say "  Do NOT install yet. Photograph this screen for Claude. Nothing was changed."
+say "  KENAI-REHEARSAL: $result"
+say "  Hold the power button to turn off."
+
+[ -n "$KENAI_TEST" ] && exit 0
+case "$(cat "$VENDOR" 2>/dev/null)" in *QEMU*) poweroff -f ;; esac   # CI virtual machine
+while :; do sleep 3600; done

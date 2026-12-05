@@ -1,0 +1,71 @@
+#!/usr/bin/bash
+# kenai-switch: the "app". Asks first, then swaps the default OS and reboots.
+#
+#   kenai-switch windows              confirm screen (5 s, A = go, B = cancel), then reboot to Windows
+#   kenai-switch windows --yes        skip the confirm screen
+#   kenai-switch windows --no-reboot  set Windows as default but stay here
+#   kenai-switch undo-update        confirm screen, then restart into the previous Kenai version
+#   kenai-switch status
+#   kenai-switch add-to-steam [--once]   add the tile + apply Kenai tile art
+set -euo pipefail
+
+LIBEXEC=/usr/libexec/kenai
+[[ -x $LIBEXEC/kenai-bootctl ]] || LIBEXEC=/usr/local/libexec/kenai
+APPS=/usr/share/applications
+[[ -f $APPS/kenai-boot-windows.desktop ]] || APPS=/usr/local/share/applications
+TILES=("$APPS/kenai-boot-windows.desktop" "$APPS/kenai-assistant.desktop" "$APPS/kenai-undo-update.desktop")
+
+notify() { command -v notify-send >/dev/null && notify-send -a "Kenai OS" "$1" || true; echo "$1"; }
+# Errors must be seen on a TV: kdialog shows over Gaming Mode too
+fail() {
+  echo "kenai-switch: $1" >&2
+  command -v kdialog >/dev/null && kdialog --title "Kenai" --error "$1" || notify "$1"
+  exit 1
+}
+
+cmd=${1:-status}; shift || true
+yes=0; reboot=1
+for a in "$@"; do
+  case $a in --yes) yes=1 ;; --no-reboot) reboot=0 ;; --once) ;; *) echo "unknown option $a" >&2; exit 1 ;; esac
+done
+
+case $cmd in
+  windows)
+    if [[ $yes -eq 0 ]] && ! "$LIBEXEC/kenai-confirm" --to windows; then
+      notify "Switch cancelled. Staying on Kenai."; exit 0
+    fi
+    out=$(pkexec "$LIBEXEC/kenai-bootctl" to-windows 2>&1) || fail "Couldn't switch to Windows: ${out:-permission denied}. Nothing was changed."
+    if [[ $reboot -eq 1 ]]; then systemctl reboot; else notify "Next boot: Windows"; fi
+    ;;
+  undo-update)
+    if [[ $yes -eq 0 ]] && ! "$LIBEXEC/kenai-confirm" --to rollback; then
+      notify "Undo cancelled. Nothing changed."; exit 0
+    fi
+    out=$(pkexec "$LIBEXEC/kenai-bootctl" rollback 2>&1) || fail "Couldn't undo the update: ${out:-permission denied}. Nothing was changed."
+    if [[ $reboot -eq 1 ]]; then systemctl reboot; else notify "Next boot: previous version"; fi
+    ;;
+  status)
+    pkexec "$LIBEXEC/kenai-bootctl" status
+    echo "NVIDIA key:    $(cat /var/lib/kenai/secureboot-status 2>/dev/null || echo 'not checked yet')"
+    ;;
+  add-to-steam)
+    marker="${XDG_STATE_HOME:-$HOME/.local/state}/kenai/steam-tile-added"
+    if [[ ! -f $marker || " $* " != *" --once "* ]]; then
+      pgrep -x steam >/dev/null || { echo "Steam not running yet; will retry next login"; exit 0; }
+      for tile in "${TILES[@]}"; do
+        [[ -f $tile ]] || continue
+        if command -v steamos-add-to-steam >/dev/null; then
+          steamos-add-to-steam "$tile"
+        else   # only talk to a running Steam (never start/block)
+          touch /tmp/addnonsteamgamefile
+          steam "steam://addnonsteamgame/$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$tile")" &
+        fi
+        sleep 2
+      done
+      mkdir -p "$(dirname "$marker")" && touch "$marker"
+      sleep 5   # give Steam a moment to write shortcuts.vdf
+    fi
+    "$LIBEXEC/kenai-steam-art" || true   # idempotent; also fixes art on later logins
+    ;;
+  *) echo "usage: kenai-switch {windows|undo-update [--yes] [--no-reboot]|status|add-to-steam [--once]}" >&2; exit 1 ;;
+esac

@@ -1,0 +1,12 @@
+[Unit]
+Description=Kenai: add the Boot to Windows tile + art to Steam
+# User unit, so it runs in Gaming Mode AND Desktop (xdg autostart is Desktop-only)
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 45
+ExecStart=/usr/bin/kenai-switch add-to-steam --once
+TimeoutStartSec=4min
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Undo Last Update
+Comment=Restart into the previous Kenai version (games and saves untouched)
+Exec=/usr/bin/kenai-switch undo-update
+Icon=/usr/share/kenai/art/undo-icon-512.png
+Terminal=false
+Categories=System;
+Keywords=rollback;undo;update;kenai;

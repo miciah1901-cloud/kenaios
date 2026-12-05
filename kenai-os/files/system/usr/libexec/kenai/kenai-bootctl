@@ -1,0 +1,100 @@
+#!/usr/bin/bash
+# kenai-bootctl: root helper that edits UEFI BootOrder / BootNext.
+# Called through pkexec by kenai-switch; the polkit rule lets the active local
+# wheel user run it without a password (works inside Gaming Mode).
+#
+#   kenai-bootctl status        show entries + current order
+#   kenai-bootctl claim-linux   put Linux first (runs every Linux boot)
+#   kenai-bootctl to-windows    put Windows first + BootNext=Windows
+#   kenai-bootctl rollback      boot the previous Kenai version next time (Undo update)
+#
+# Entry choice (so a leftover entry from an old install never wins):
+#   Linux   = the entry we booted from (BootCurrent) if it looks like Linux,
+#             else the first ACTIVE matching entry, else any matching entry.
+#   Windows = the first ACTIVE "Windows Boot Manager" entry, else any.
+set -euo pipefail
+
+CONF=/etc/kenai/boot.conf
+LINUX_MATCH='Kenai|Bazzite|Fedora|shimx64'
+WINDOWS_MATCH='Windows Boot Manager|bootmgfw'
+# shellcheck disable=SC1090
+[[ -r $CONF ]] && source "$CONF"
+
+EFIBOOTMGR=${EFIBOOTMGR:-efibootmgr}
+RPMOSTREE=${RPMOSTREE:-rpm-ostree}
+ENTRIES=""
+
+die() { echo "kenai-bootctl: $*" >&2; exit 1; }
+load() { ENTRIES=$("$EFIBOOTMGR" -v); }
+entry_lines() { grep -E '^Boot[0-9A-Fa-f]{4}\*? ' <<<"$ENTRIES" || true; }
+id_of() { sed -nE 's/^Boot([0-9A-Fa-f]{4}).*/\1/p' | head -n1; }
+current_order() { sed -nE 's/^BootOrder: *//p' <<<"$ENTRIES"; }
+boot_current() { sed -nE 's/^BootCurrent: *//p' <<<"$ENTRIES"; }
+
+# $1 = include regex, $2 = exclude regex (optional)
+matching() {
+  local lines
+  lines=$(entry_lines | grep -iE "$1" || true)
+  [[ -n ${2:-} ]] && lines=$(grep -viE "$2" <<<"$lines" || true)
+  printf '%s\n' "$lines" | sed '/^$/d'
+}
+
+linux_id() {
+  local cur lines
+  cur=$(boot_current)
+  lines=$(matching "$LINUX_MATCH" "$WINDOWS_MATCH")
+  if [[ -n $cur ]] && grep -qiE "^Boot$cur\*? " <<<"$lines"; then echo "$cur"; return; fi
+  { grep -E '^Boot[0-9A-Fa-f]{4}\* ' <<<"$lines" || true; echo "$lines"; } | sed '/^$/d' | id_of
+}
+
+windows_id() {
+  local lines
+  lines=$(matching "$WINDOWS_MATCH")
+  { grep -E '^Boot[0-9A-Fa-f]{4}\* ' <<<"$lines" || true; echo "$lines"; } | sed '/^$/d' | id_of
+}
+
+# Put $1 first. Keeps every other entry; if BootOrder is empty/missing, rebuilds
+# it from all entries so nothing disappears from the firmware menu.
+set_first() {
+  local id=$1 order new e
+  order=$(current_order)
+  [[ ${order%%,*} == "$id" ]] && return 0   # already first: no NVRAM write
+  [[ -n $order ]] || order=$(entry_lines | id_of_all)
+  new=$id
+  IFS=',' read -ra parts <<<"$order"
+  for e in "${parts[@]}"; do [[ -n $e && $e != "$id" ]] && new+=",$e"; done
+  "$EFIBOOTMGR" -q -o "$new"
+}
+id_of_all() { sed -nE 's/^Boot([0-9A-Fa-f]{4}).*/\1/p' | paste -sd, -; }
+
+# rollback doesn't need firmware entries
+if [[ ${1:-} == rollback ]]; then
+  [[ $EUID -eq 0 || -n ${KENAI_TEST:-} ]] || die "must run as root"
+  n=$("$RPMOSTREE" status --json | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["deployments"]))')
+  (( n >= 2 )) || die "there's no previous version to go back to yet"
+  "$RPMOSTREE" rollback
+  exit 0
+fi
+
+load
+case ${1:-status} in
+  status)
+    lid=$(linux_id); wid=$(windows_id)
+    echo "Linux entry:   ${lid:-<not found>}"
+    echo "Windows entry: ${wid:-<not found>}"
+    echo "BootCurrent:   $(boot_current)"
+    echo "BootOrder:     $(current_order)"
+    if command -v mokutil >/dev/null; then echo "Secure Boot:   $(mokutil --sb-state 2>/dev/null | head -n1)"; fi
+    ;;
+  claim-linux)
+    id=$(linux_id); [[ -n $id ]] || die "no Linux boot entry matched '$LINUX_MATCH'"
+    set_first "$id"
+    ;;
+  to-windows)
+    [[ $EUID -eq 0 || -n ${KENAI_TEST:-} ]] || die "must run as root"
+    id=$(windows_id); [[ -n $id ]] || die "no Windows boot entry matched '$WINDOWS_MATCH'"
+    set_first "$id"
+    "$EFIBOOTMGR" -q -n "$id"   # one-shot next boot too
+    ;;
+  *) die "usage: kenai-bootctl {status|claim-linux|to-windows|rollback}" ;;
+esac

@@ -1,0 +1,7 @@
+[Unit]
+Description=Kenai OS: check this boot worked (auto-rollback after 2 bad boots)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/kenai/kenai-health

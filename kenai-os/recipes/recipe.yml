@@ -1,0 +1,50 @@
+---
+# yaml-language-server: $schema=https://schema.blue-build.org/recipe-v1.json
+# Kenai OS — couch-first gaming image for KENAI (RTX 4080 Super, ASUS B850)
+#
+# Base: bazzite-deck-nvidia
+#   - boots straight into Steam Gaming Mode (SteamOS-style session)
+#   - "Switch to Desktop" in the Steam power menu -> KDE Plasma
+#   - NVIDIA open kernel modules prebuilt + signed with Universal Blue's key
+#   - Kenai adds shim_certificate.efi so that key is trusted WITHOUT the
+#     arrow-key MokManager screen (see kenai-certmule-install)
+name: kenai-os
+description: Kenai OS — Bazzite Gaming Mode + NVIDIA, with one-tap Windows/Linux boot switching
+base-image: ghcr.io/ublue-os/bazzite-deck-nvidia
+image-version: stable
+# Builds publish ONLY to :testing. CI promotes to :latest (what your PC updates from)
+# after the Secure Boot rehearsal passes, so a broken build never reaches you.
+alt-tags:
+  - testing
+
+modules:
+  # Confirm screen + Assistant: Qt 6 for Python (KDE already ships Qt 6), gamepad input,
+  # Inter font, pw-record for voice (pipewire-utils)
+  - type: dnf
+    install:
+      packages:
+        - python3-pyside6
+        - python3-evdev
+        - rsms-inter-fonts
+        - pipewire-utils
+
+  # Drop Kenai's tools into the image (/usr, /etc)
+  - type: files
+    files:
+      - source: system
+        destination: /
+
+  # Every Linux boot makes Linux the sticky default (see kenai-bootctl claim)
+  - type: systemd
+    system:
+      enabled:
+        - kenai-claim-boot.service
+        - kenai-certmule.service   # arrow-key-free NVIDIA Secure Boot trust
+        - kenai-health.timer       # auto-rollback after 2 bad boots, pins known-good
+    user:
+      enabled:
+        - kenai-steam-tile.service # Steam tiles in Gaming Mode too
+        - kenai-notice.service     # TV-readable warnings (NVIDIA trust, rollback)
+
+  # Makes the image cosign-signed so you can rebase with ostree-image-signed
+  - type: signing

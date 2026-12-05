@@ -1,0 +1,11 @@
+// Let the logged-in (active, local) wheel user flip the boot order with no
+// password prompt — needed because Gaming Mode has no password dialog.
+// Scope: ONLY the kenai-bootctl helper, nothing else.
+polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.policykit.exec" &&
+      (action.lookup("program") == "/usr/libexec/kenai/kenai-bootctl" ||
+       action.lookup("program") == "/usr/local/libexec/kenai/kenai-bootctl") &&
+      subject.local && subject.active && subject.isInGroup("wheel")) {
+    return polkit.Result.YES;
+  }
+});
